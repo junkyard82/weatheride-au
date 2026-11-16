@@ -223,8 +223,14 @@ BarWidget {
   // (WidgetButton default horizontalMargin 8.5; clock 8.75, powerdeck 7.5,
   // fronius pillMargin Style.spaceReal(8.5)) instead of the dots' own 2px
   // edge margins sitting against its neighbours. Spacing BETWEEN the dots
-  // stays tight (horizontalMargin: 2 on each dot below).
+  // is set by dotSlot below.
   readonly property real pillMargin: Style.spaceReal(8.5)
+  // Omarchy 4.5 gives a single-glyph WidgetButton a fixed Style.bar.iconSlot
+  // (27 px) and ignores horizontalMargin, which spread the dots apart. A dot
+  // only needs the glyph canvas (16 px): glyph ink 12 px + 2 px each side,
+  // i.e. the ~4 px gap this row had before 4.5. Theme-scaled, so a theme that
+  // tunes icon-canvas/icon-size still fits.
+  readonly property real dotSlot: Style.bar.iconCanvas
   implicitWidth: dotRow.implicitWidth + pillMargin * 2
   implicitHeight: dotRow.implicitHeight
 
@@ -296,7 +302,7 @@ BarWidget {
         // with no location configured the tooltip says so instead of showing
         // the placeholder; the panel (left-click) has the setup command.
         tooltipText: root.location === "" ? "weatheride-au · location not set" : root.debugTooltip
-        horizontalMargin: 2
+        fixedWidth: root.dotSlot
         onPressed: function(b) { if (b === Qt.LeftButton) root.togglePanel() }
       }
     }
