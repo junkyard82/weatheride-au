@@ -222,8 +222,9 @@ BarWidget {
   // gets the same style-scaled side margins as a single widget pill
   // (WidgetButton default horizontalMargin 8.5; clock 8.75, powerdeck 7.5,
   // fronius pillMargin Style.spaceReal(8.5)) instead of the dots' own 2px
-  // edge margins sitting against its neighbours. Spacing BETWEEN the dots
-  // is set by dotSlot below.
+  // edge margins sitting against its neighbours. This is the side margin on
+  // a horizontal bar and the end margin on a vertical one. Spacing BETWEEN
+  // the dots is set by dotSlot below.
   readonly property real pillMargin: Style.spaceReal(8.5)
   // Omarchy 4.5 gives a single-glyph WidgetButton a fixed Style.bar.iconSlot
   // (27 px) and ignores horizontalMargin, which spread the dots apart. A dot
@@ -231,8 +232,8 @@ BarWidget {
   // i.e. the ~4 px gap this row had before 4.5. Theme-scaled, so a theme that
   // tunes icon-canvas/icon-size still fits.
   readonly property real dotSlot: Style.bar.iconCanvas
-  implicitWidth: dotRow.implicitWidth + pillMargin * 2
-  implicitHeight: dotRow.implicitHeight
+  implicitWidth: root.vertical ? root.barSize : dotRow.implicitWidth + pillMargin * 2
+  implicitHeight: root.vertical ? dotRow.implicitHeight + pillMargin * 2 : dotRow.implicitHeight
 
   // Settings panel (Panel.qml), the omarchy.weather panelLoader pattern.
   // Shape contract for the bar's popout routing.
@@ -275,10 +276,11 @@ BarWidget {
   onSettingsChanged: injectPanel()
 
   // One dot per day in root.dayStates (index i = day i+1, tomorrow first).
-  // Row + Repeater (day count configurable 1–7). Left-click any dot →
-  // settings panel.
-  Row {
+  // Flow + Repeater (day count configurable 1–7): a row on a horizontal
+  // bar, a column on a vertical one. Left-click any dot → settings panel.
+  Flow {
     id: dotRow
+    flow: root.vertical ? Flow.TopToBottom : Flow.LeftToRight
     anchors.centerIn: parent
     Repeater {
       model: root.dayStates.length
@@ -302,7 +304,10 @@ BarWidget {
         // with no location configured the tooltip says so instead of showing
         // the placeholder; the panel (left-click) has the setup command.
         tooltipText: root.location === "" ? "weatheride-au · location not set" : root.debugTooltip
-        fixedWidth: root.dotSlot
+        // A horizontal bar wants a narrow slot; a vertical one fills the
+        // bar width and stacks short slots, so the dots keep the pre-4.5 gap.
+        fixedWidth: root.vertical ? -1 : root.dotSlot
+        fixedHeight: root.vertical ? root.dotSlot : -1
         onPressed: function(b) { if (b === Qt.LeftButton) root.togglePanel() }
       }
     }
