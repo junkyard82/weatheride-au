@@ -3,8 +3,11 @@
 # bom-api — the only thing in this plugin that talks to the network.
 #
 # A thin bridge between the Omarchy weatheride-au bar widget and the Bureau of
-# Meteorology's public API (api.weather.bom.gov.au — the same API the BOM app
-# uses; no key, no account). Keeping it in one small bash script means the
+# Meteorology's public website API (api.bom.gov.au — the API behind
+# www.bom.gov.au; no key, no account). The legacy geohash API this bridge was
+# originally written against (api.weather.bom.gov.au/v1) was retired by BOM
+# in December 2026 — every endpoint answers 403 — which is what forced the
+# migration to this API. Keeping it in one small bash script means the
 # behaviour is auditable in a minute and testable from any terminal.
 #
 # FORKED from the io.github.zuccs.bom-weather plugin (MIT), retargeted for
@@ -19,18 +22,20 @@
 #
 # <location> is free text: a suburb, town or postcode, optionally with a state
 # ("Brighton VIC", "3186", "Katoomba"). A state or postcode in the query
-# filters the Bureau's search results; the first match wins.
+# filters the Bureau's autocomplete results; the first match wins.
 #
 # Every command prints exactly one JSON object on stdout. API and network
 # failures are reported inside that object as {"ok":false,"error":...} with
 # exit code 0, so the caller has one code path; exit 64 means a usage error.
 #
-# The API is unofficial: undocumented, unversioned in practice, and its
-# responses carry a BOM copyright notice. This bridge is polite with it — an
-# honest User-Agent, a floor on the refresh rate upstream in the widget, and a
-# cache under $XDG_STATE_HOME/omarchy/weatheride-au so a shell restart or a
-# panel open never costs a request. Location lookups are cached indefinitely
-# (suburbs do not move).
+# The API is unofficial: reverse-engineered from the bom.gov.au front-end,
+# undocumented, and its responses carry a BOM copyright notice. It sits behind
+# Akamai's bot manager, which blocks the default curl User-Agent with an HTML
+# page — hence the honest identifying UA below (which must NOT contain a URL).
+# This bridge is polite with it: a floor on the refresh rate upstream in the
+# widget, and a cache under $XDG_STATE_HOME/omarchy/weatheride-au so a shell
+# restart or a panel open never costs a request. Location lookups are cached
+# indefinitely (suburbs do not move).
 #
 # Everything this script reads is treated as hostile: the state directory sits
 # at a predictable path, so no file in it is opened through a symlink or
@@ -39,13 +44,17 @@
 
 set -euo pipefail
 
-readonly API="https://api.weather.bom.gov.au/v1"
-readonly USER_AGENT="weatheride-au/0.2 (io.github.junkyard82.weatheride-au bar widget)"
+readonly API="https://api.bom.gov.au/apikey/v1"
+# NOTE: verified 2026-12-10 that Akamai 404-blocks any UA containing a
+# reverse-DNS-style token (the old "(io.github.junkyard82.weatheride-au …)"
+# suffix was blocked); a plain app token + parenthetical description is served
+# fine. Keep the UA free of URLs and dotted identifiers.
+readonly USER_AGENT="weatheride-au/0.3 (Omarchy bar widget)"
 readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/weatheride-au"
 
 # Nothing legitimate here is close to this big: the largest response is the
-# hourly forecast (73 periods, ~60 KB). It is the ceiling on any single thing
-# we read into memory or feed to jq.
+# hourly forecast (up to 192 periods across 8 days, ~80 KB). It is the ceiling
+# on any single thing we read into memory or feed to jq.
 readonly MAX_BYTES=$((1024 * 1024))
 
 usage() {
@@ -203,28 +212,33 @@ response_body() {
   return 0
 }
 
-# GET one BOM endpoint and print its validated .data on stdout.
+# GET one BOM endpoint and print its JSON body on stdout.
 # Return: 0 ok · 1 transport failure (no route, timeout, TLS) · 2 the endpoint
-# answered but not usefully (non-200, oversized, or .data fails the jq check).
-fetch_data() { # <url> <jq-type-check>
+# answered but not usefully (non-200 — including Akamai's HTML block page —
+# oversized, or the body fails the jq check).
+fetch_json() { # <url> <jq-check-on-body>
   local url="$1" check="$2" body
   request "$url" || return 1
   (( $(file_size "$BODY_FILE") >= MAX_BYTES )) && return 2
   [[ "$HTTP_CODE" == "200" ]] || return 2
   body="$(response_body)"
-  jq -e ".data | $check" <<<"$body" >/dev/null 2>&1 || return 2
-  jq -c '.data' <<<"$body"
+  jq -e "$check" <<<"$body" >/dev/null 2>&1 || return 2
+  jq -c '.' <<<"$body"
 }
 
 # ---- Location resolution -------------------------------------------------------
 #
 # The query is free text from the widget's settings. A state token or a 4-digit
-# postcode in it becomes a filter on the Bureau's search results (its search
-# endpoint itself ignores state suffixes: "brighton vic" matches nothing,
-# "brighton" matches a Brighton in four states).
+# postcode in it becomes a filter on the Bureau's autocomplete results
+# ("brighton" alone matches a Brighton in four states).
 #
-# Resolved locations are cached in locations.json keyed by the normalised
-# query, indefinitely — suburbs do not move.
+# The new API has no geohash. Resolution is autocomplete (name → place_id +
+# forecast grid cell + timezone) plus one place-details call for the nearest
+# observation station (the panel's station line). Resolved locations are
+# cached in locations.json keyed by the normalised query, indefinitely —
+# suburbs do not move. Cache entries carry v:2; entries from the retired
+# geohash API are ignored, so a stored location re-resolves transparently
+# once after the migration.
 
 normalize_query() { # <query> → lowercase, single-spaced, bounded
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ' \
@@ -253,7 +267,7 @@ resolve_location() { # <normalized-query>
 
   local locations_cache="$STATE_DIR/locations.json"
   local cached
-  if cached="$(emit_cache "$locations_cache" '.[$q] | select(type == "object")' --arg q "$query")" \
+  if cached="$(emit_cache "$locations_cache" '.[$q] | select(type == "object" and .v == 2)' --arg q "$query")" \
      && [[ -n "$cached" ]]; then
     printf '%s\n' "$cached"
     return 0
@@ -261,7 +275,7 @@ resolve_location() { # <normalized-query>
 
   local encoded
   encoded="$(jq -rn --arg t "$term" '$t | @uri')"
-  if ! request "$API/locations?search=$encoded"; then
+  if ! request "$API/locations/places/autocomplete?name=$encoded&limit=5&website-sort=true"; then
     echo "FAIL:network"
     return 0
   fi
@@ -271,16 +285,35 @@ resolve_location() { # <normalized-query>
   fi
   local match
   match="$(response_body | jq -c --arg state "$state" --arg pc "$postcode" '
-    .data | select(type == "array")
-    | map(select(type == "object"))
+    .candidates | select(type == "array")
+    | map(select(type == "object" and .type == "place"))
     | map(select($state == "" or .state == $state))
-    | map(select($pc == "" or .postcode == $pc))
-    | .[0] | select(type == "object")
-    | {name, state, postcode, geohash}' 2>/dev/null)" || match=""
+    | map(select($pc == "" or ((.postcode.name // "") | tostring) == $pc))
+    | .[0] | select(type == "object" and (.gridcells.forecast.x != null))
+    | {v:2, place_id:.id, name:.name, state:(.state // null),
+       postcode:((.postcode.name // null) | tostring),
+       lat:.coordinate.latitude, lon:.coordinate.longitude,
+       grid_x:.gridcells.forecast.x, grid_y:.gridcells.forecast.y,
+       timezone:(.timezone // null), station:null}' 2>/dev/null)" || match=""
   if [[ -z "$match" || "$match" == *$'\n'* ]]; then
     echo "FAIL:not-found"
     return 0
   fi
+
+  # Nearest observation station for the panel's station line. Degrades to
+  # null (the panel hides the line) if this one lookup fails — the forecast
+  # itself does not depend on it.
+  local pid station="null"
+  pid="$(jq -r '.place_id' <<<"$match" | tr -cd 'A-Za-z0-9_-')"
+  if [[ -n "$pid" ]] \
+     && request "$API/locations/places/details/place/$pid?filter=nearby_type:bom_stn&radius=100000&nearby_limit=10" \
+     && [[ "$HTTP_CODE" == "200" ]] && (( $(file_size "$BODY_FILE") < MAX_BYTES )); then
+    station="$(response_body | jq -c '
+      .place.location_hierarchy.nearest | select(type == "object")
+      | {bom_id:(.id | tostring), name:(.name // null), distance:(.distance // null)}' 2>/dev/null)" || station=""
+    [[ -n "$station" && "$station" != *$'\n'* ]] || station="null"
+  fi
+  match="$(jq -c --argjson st "$station" '. + {station:$st}' <<<"$match")" || { echo "FAIL:lookup"; return 0; }
 
   # Merge into the cache, keeping the newest 50 queries; a cache that has
   # rotted is simply replaced.
@@ -299,7 +332,7 @@ resolve_failure() { # <normalized-query> <reason>  — always exits
   case "$2" in
     empty) fail "no-location" "No location set. Set one with: omarchy bar set io.github.junkyard82.weatheride-au location \"Brighton VIC\"" ;;
     not-found) fail "not-found" "The Bureau has no location matching \"$1\". Try a nearby suburb, add the state, or use a postcode." ;;
-    network) fail "network" "Could not reach api.weather.bom.gov.au to look up \"$1\"." ;;
+    network) fail "network" "Could not reach api.bom.gov.au to look up \"$1\"." ;;
     *) fail "lookup" "Location lookup failed ($2)." ;;
   esac
 }
@@ -355,11 +388,10 @@ cmd_weather() {
   fi
 
   require_location "$query"
-  local geohash geohash6
-  geohash="$(jq -r '.geohash // ""' <<<"$LOCATION" | tr -cd '0-9a-z' | head -c 7)"
-  (( ${#geohash} >= 6 )) || fail "bad-location" "The Bureau returned a location without a usable geohash."
-  geohash6="${geohash:0:6}"
-  local cache="$STATE_DIR/weather-$geohash6.json"
+  local place_id
+  place_id="$(jq -r '.place_id // ""' <<<"$LOCATION" | tr -cd 'A-Za-z0-9_-')"
+  [[ -n "$place_id" ]] || fail "bad-location" "The Bureau returned a location without a usable place id."
+  local cache="$STATE_DIR/weather-$place_id.json"
 
   # A forced refresh (--max-age 0) still treats a cache under 10 s old as
   # fresh, so a broadcast refresh across monitors is a single round. The cached
@@ -372,34 +404,69 @@ cmd_weather() {
     return 0
   fi
 
-  # Four endpoints, one JSON out. The daily forecast is the core — without it,
-  # serve the cache or fail. Observations, the hourly forecast and the warnings
-  # degrade on their own: obs to null (a remote town may simply have no nearby
-  # station), hourly to [], warnings to null so the caller can tell "unknown"
-  # from "none" and keep showing the warnings it already had.
-  local daily obs hourly warnings rc
-  rc=0; daily="$(fetch_data "$API/locations/$geohash6/forecasts/daily" 'type == "array" and length > 0')" || rc=$?
-  (( rc == 0 )) || serve_cache_or_fail "$cache" "network" "Could not fetch the BOM forecast for \"$query\"."
-  rc=0; obs="$(fetch_data "$API/locations/$geohash6/observations" 'type == "object"')" || rc=$?
-  if (( rc == 1 )); then
-    serve_cache_or_fail "$cache" "network" "Could not fetch BOM observations."
-  elif (( rc == 2 )); then
-    obs="null"
-  fi
-  hourly="$(fetch_data "$API/locations/$geohash6/forecasts/hourly" 'type == "array"')" || hourly="[]"
-  warnings="$(fetch_data "$API/locations/$geohash6/warnings" 'type == "array"')" || warnings="null"
+  # Three endpoints, one JSON out. The daily grid forecast is the core —
+  # without it, serve the cache or fail. The two hourly payloads degrade on
+  # their own to empty (the widget then falls back to whole-day rules for
+  # every day). Observations need no request: the nearest station is resolved
+  # once with the location and cached (the panel only shows its name+distance).
+  # Warnings are not fetched at all — nothing in this plugin consumes them.
+  local tz gx gy tze daily h1 h3 rc
+  # The timezone param is mandatory on the grid endpoints; autocomplete always
+  # provides it. The fallback keeps a hand-edited cache usable (Sydney = the
+  # majority zone, and it only affects local-day bucketing near midnight).
+  tz="$(jq -r '.timezone // "Australia/Sydney"' <<<"$LOCATION")"
+  gx="$(jq -r '.grid_x // empty' <<<"$LOCATION")"
+  gy="$(jq -r '.grid_y // empty' <<<"$LOCATION")"
+  [[ "$gx" =~ ^[0-9]+$ && "$gy" =~ ^[0-9]+$ ]] \
+    || fail "bad-location" "The Bureau returned a location without a forecast grid cell."
+  tze="$(jq -rn --arg t "$tz" '$t | @uri')"
 
+  rc=0; daily="$(fetch_json "$API/forecasts/daily/$gx/$gy?timezone=$tze" '.fcst.daily | type == "array" and length > 0')" || rc=$?
+  (( rc == 0 )) || serve_cache_or_fail "$cache" "network" "Could not fetch the BOM forecast for \"$query\"."
+  rc=0; h1="$(fetch_json "$API/forecasts/1hourly/$gx/$gy?timezone=$tze" '.fcst | type == "array"')" || h1=""
+  rc=0; h3="$(fetch_json "$API/forecasts/3hourly/$gx/$gy?timezone=$tze" '.fcst | type == "array"')" || h3=""
+  [[ -n "$h1" ]] || h1='{"fcst":[]}'
+  [[ -n "$h3" ]] || h3='{"fcst":[]}'
+
+  # Reshape the new API into the contract Model.js has always consumed:
+  #   daily[].{date, rain.chance, rain.amount.max, temp_max, temp_min}
+  #   hourly[].{time, temp, rain.chance, wind.gust_speed_kilometre}
+  #   observations.station.{bom_id, name, distance}
+  # rain.amount.max = exceeding_25percentchance_total_mm — PROVEN equivalent
+  # to the old API's amount.max (the old cache's own
+  # precipitation_amount_25_percent_chance field matched it on every row).
+  # The new hourly split: 1hourly carries temp/gusts, 3hourly carries the
+  # rain chance (repeated across each 3-hour block, joined by time here).
+  # Gusts arrive in m/s; the old contract (and thresholds) are km/h.
+  local st
+  st="$(jq -c '.station // null' <<<"$LOCATION")"
   local out
-  out="$(jq -cn --argjson now "$(date +%s)" --arg q "$query" \
-      --argjson loc "$LOCATION" --argjson obs "$obs" --argjson daily "$daily" \
-      --argjson hourly "$hourly" --argjson warnings "$warnings" '
+  out="$(jq -cn --arg now "$(date +%s)" --arg q "$query" \
+      --argjson loc "$LOCATION" --argjson st "$st" \
+      --argjson daily "$daily" --argjson h1 "$h1" --argjson h3 "$h3" '
+    ([$h1.fcst[]?.["1hourly"][]? | select(type == "object")]) as $hours |
+    ([$h3.fcst[]?.["3hourly"][]? | select(type == "object")]) as $blocks |
     {ok:true, query:$q, fetchedAt:$now, cached:false, stale:false,
-     location:$loc,
-     observations:$obs,
-     daily:($daily[0:9] | map(select(type == "object"))),
-     hourly:($hourly[0:96] | map(select(type == "object"))),
-     warnings:(if $warnings == null then null
-               else ($warnings[0:20] | map(select(type == "object"))) end)}' 2>/dev/null)" \
+     location:($loc | {name, state, postcode, place_id, grid_x, grid_y, timezone}),
+     observations:(if ($st | type) == "object" then {station:$st} else null end),
+     daily:($daily.fcst.daily | map(select(type == "object"))[0:9]
+       | map({date: .date_utc,
+              rain: {chance: (.atm.surf_air.precip.any_probability_percent // null),
+                     amount: {max: (.atm.surf_air.precip.exceeding_25percentchance_total_mm // null)}},
+              temp_max: .atm.surf_air.temp_max_cel,
+              temp_min: .atm.surf_air.temp_min_cel})),
+     hourly:($hours[0:192] | map(
+       . as $h
+       | ($h.time_utc // "") as $t
+       | (($blocks | map(select((.start_time_utc // "") <= $t and $t < (.end_time_utc // "")))
+           | .[0].atm.surf_air.precip.precip_any_probability_percent) // null) as $ch
+       | $h.atm.surf_air.wind.gust_speed_10m_max_mps as $gust
+       | {time: $t,
+          temp: ($h.atm.surf_air.temp_cel // null),
+          rain: {chance: $ch},
+          wind: {gust_speed_kilometre:
+                   (if $gust == null then null else (($gust * 36 | round) / 10) end)}})),
+     warnings:[]}' 2>/dev/null)" \
     || serve_cache_or_fail "$cache" "bad-response" "The Bureau returned a forecast we could not read."
   write_cache "$cache" "$out"
   printf '%s\n' "$out"
