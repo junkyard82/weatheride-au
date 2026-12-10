@@ -441,7 +441,7 @@ cmd_weather() {
   local st
   st="$(jq -c '.station // null' <<<"$LOCATION")"
   local out
-  out="$(jq -cn --arg now "$(date +%s)" --arg q "$query" \
+  out="$(jq -cn --argjson now "$(date +%s)" --arg q "$query" \
       --argjson loc "$LOCATION" --argjson st "$st" \
       --argjson daily "$daily" --argjson h1 "$h1" --argjson h3 "$h3" '
     ([$h1.fcst[]?.["1hourly"][]? | select(type == "object")]) as $hours |
