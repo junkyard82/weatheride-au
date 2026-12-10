@@ -95,8 +95,8 @@ rm -rf ~/.local/state/omarchy/weatheride-au ~/.local/state/omarchy/settings/weat
 
 ## Privacy & security
 
-- The only network endpoint is `https://api.weather.bom.gov.au` — the public, keyless API behind the Bureau's own app and website. Nothing about you is sent beyond the location you configured; there is no IP geolocation. The only file written is the response cache above.
-- The API is unofficial, undocumented, and its responses carry a BOM copyright notice reserving the data service. It has been around for years and an ecosystem of open-source clients reads it, but there is no guarantee it will be around in the future. The bridge sends an honest User-Agent and the refresh cadence keeps usage well below what the BOM app itself generates.
+- The only network endpoint is `https://api.bom.gov.au` — the keyless API behind the Bureau's own website (www.bom.gov.au). Nothing about you is sent beyond the location you configured; there is no IP geolocation. The only file written is the response cache above.
+- The API is unofficial: reverse-engineered from the Bureau's website front-end, undocumented, and its responses carry a BOM copyright notice reserving the data service. (Its predecessor, the legacy `api.weather.bom.gov.au` API, was retired without notice in December 2026 — there is no guarantee this one will last either.) The bridge sends an honest User-Agent and the refresh cadence keeps usage well below what the BOM website itself generates.
 - `bin/bom-api` is ~400 lines of bash. Read it before you enable the plugin, as with any Omarchy plugin.
 - Omarchy plugins run in the user's shell process and are not sandboxed.
 
